@@ -213,6 +213,16 @@ class Plane:
 
 # ── Renderer ─────────────────────────────────────────────────────────────────
 
+def _xterm_rgb(idx: int) -> Tuple[int, int, int]:
+    """Approximate RGB of an xterm-256 palette index (16-255)."""
+    if idx >= 232:
+        v = 8 + (idx - 232) * 10
+        return v, v, v
+    idx -= 16
+    steps = (0, 95, 135, 175, 215, 255)
+    return steps[idx // 36], steps[idx // 6 % 6], steps[idx % 6]
+
+
 class CursesRenderer:
     """Composite planes and output to curses screen.
 
@@ -222,22 +232,36 @@ class CursesRenderer:
          screen framebuffer (overwriting whatever lower plane wrote).
       3. Map RGB → 256-colour index → curses colour pair (cached).
 
-    The pair cache starts at pair 32 to leave 1-31 free for any scene that
-    uses legacy 8-colour pairs.  The cache evicts all entries if it fills
-    (keeps the last-used pairs valid; stale pairs may briefly show wrong
-    colour on the eviction frame).
+    Background: scenes are designed on black, so BLACK maps to xterm colour 16
+    (true black; terminal themes don't remap 16-255, unlike ANSI colour 0) and
+    the screen's background is set to it too.  It is not drawn as the
+    terminal's default background, which on a non-black theme would show
+    through wherever a scene used BLACK next to a near-black colour.
+
+    Colour pairs: the usable count is what color_pair() can encode in a cell
+    attribute (A_COLOR), not COLOR_PAIRS.  macOS's ncurses reports 32767 pairs
+    but A_COLOR has 8 bits, so pair 300 would render as pair 44 with
+    A_STANDOUT (reverse video) set.  Pairs are allocated on demand; when few
+    are left, the cache is reset at the START of a frame.  That is safe
+    because every on-screen cell is redrawn during the frame and ncurses
+    repaints cells whose pair is redefined.  Redefining mid-frame would
+    recolour cells already drawn that frame, so a frame that runs out instead
+    reuses the nearest existing pair.
     """
 
-    _PAIR_BASE = 32
-    _PAIR_MAX  = 4096   # curses supports up to COLOR_PAIRS-1
+    _BG_PAIR   = 1      # screen background: default fg on true black
+    _PAIR_BASE = 2      # first pair handed out by the cache
+    _HEADROOM  = 64     # reset at frame start when fewer pairs than this remain
+    _BLACK_IDX = 16     # xterm-256 true black
 
     def __init__(self):
         self._pair_cache: Dict[Tuple[int, int], int] = {}
         # (fg, bg, bold, dim, blink) → full curses attr.  Skips the RGB→256
         # quantisation and pair lookup for colours already seen; cleared
-        # together with _pair_cache on eviction.
+        # together with _pair_cache.
         self._attr_cache: Dict[tuple, int] = {}
         self._next_pair  = self._PAIR_BASE
+        self._pair_max   = 0        # highest usable pair number
         self._can_256    = False
         self._stdscr     = None
 
@@ -246,40 +270,49 @@ class CursesRenderer:
         curses.start_color()
         curses.use_default_colors()
         self._can_256 = curses.COLORS >= 256
-        # Eagerly define the standard green gradient pairs used by Matrix
+        # Pairs color_pair() can represent: A_COLOR is the pair-number field.
+        encodable = (curses.A_COLOR >> 8) + 1
+        self._pair_max = min(curses.COLOR_PAIRS, encodable) - 1
         if self._can_256:
-            _MATRIX_GREENS = [
-                (231, -1),  # white fg, default bg
-                (46,  -1),  # #00ff00
-                (40,  -1),  # #00d700
-                (34,  -1),  # #00af00
-                (28,  -1),  # #008700
-                (22,  -1),  # #005f00
-                (234, -1),  # #1c1c1c  (ghost)
-                (236, -1),  # #303030  (faint ghost)
-            ]
-            for i, (fg, bg) in enumerate(_MATRIX_GREENS):
-                pair = self._PAIR_BASE + i
-                curses.init_pair(pair, fg, bg)
-            self._next_pair = self._PAIR_BASE + len(_MATRIX_GREENS)
+            curses.init_pair(self._BG_PAIR, -1, self._BLACK_IDX)
+            stdscr.bkgd(" ", curses.color_pair(self._BG_PAIR))
+
+    def _reset_pairs(self) -> None:
+        self._pair_cache.clear()
+        self._attr_cache.clear()
+        self._next_pair = self._PAIR_BASE
+
+    def _nearest_pair(self, fg_idx: int, bg_idx: int) -> int:
+        """Closest already-defined pair (no pairs left this frame)."""
+        fr, fg_, fb = _xterm_rgb(fg_idx)
+        br, bg_, bb = _xterm_rgb(bg_idx)
+        best, best_d = 0, None
+        for (f, b), pair in self._pair_cache.items():
+            r1, g1, b1 = _xterm_rgb(f)
+            r2, g2, b2 = _xterm_rgb(b)
+            # Weight background mismatches heavily: they show as blocks
+            d = ((r1 - fr) ** 2 + (g1 - fg_) ** 2 + (b1 - fb) ** 2
+                 + 4 * ((r2 - br) ** 2 + (g2 - bg_) ** 2 + (b2 - bb) ** 2))
+            if best_d is None or d < best_d:
+                best, best_d = pair, d
+        return best
 
     def _get_pair(self, fg: Color, bg: Color) -> int:
         """Return a curses pair number for this fg/bg combination."""
         if not self._can_256:
             return 0
-        fg_idx = fg.to_256()
-        bg_idx = bg.to_256() if bg != BLACK else -1
-        key    = (fg_idx, bg_idx)
-        if key in self._pair_cache:
-            return self._pair_cache[key]
-        # Evict if full
-        if self._next_pair >= min(self._PAIR_MAX, curses.COLOR_PAIRS - 1):
-            self._pair_cache.clear()
-            self._attr_cache.clear()
-            self._next_pair = self._PAIR_BASE + 8  # keep the eager greens
-        pair = self._next_pair
-        self._next_pair += 1
-        curses.init_pair(pair, fg_idx, bg_idx)
+        key = (fg.to_256(), bg.to_256())
+        pair = self._pair_cache.get(key)
+        if pair is not None:
+            return pair
+        if self._next_pair > self._pair_max:
+            # Out of pairs mid-frame: approximate rather than redefine a pair
+            # that cells drawn earlier this frame may be using.
+            pair = self._nearest_pair(*key)
+        else:
+            pair = self._next_pair
+            self._next_pair += 1
+            curses.init_pair(pair, *key)
         self._pair_cache[key] = pair
         return pair
 
@@ -296,7 +329,12 @@ class CursesRenderer:
         return attr
 
     def composite(self, planes: list[Plane], h: int, w: int) -> None:
-        """Composite all planes z-back-to-front onto the curses screen."""
+        """Composite all planes z-back-to-front onto the curses screen.
+
+        Call once per frame, after erasing the screen.
+        """
+        if self._next_pair > self._pair_max - self._HEADROOM:
+            self._reset_pairs()     # frame start: safe to redefine pairs
         addstr     = self._stdscr.addstr
         attr_cache = self._attr_cache
         attr_for   = self._attr_for

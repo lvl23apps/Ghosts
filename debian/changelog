@@ -4,6 +4,12 @@ ghosts (2.0.1-1) UNRELEASED; urgency=low
     tests it on clean Ubuntu 24.04 and Debian 12.
   * Topo Flyover and Plasma render about 2x faster (now within 30 FPS at
     200x50) by precomputing per-row, per-column and per-geometry terms.
+  * Fix wrong colours and reverse-video blocks after switching scenes for
+    a while: colour pairs above 255 overflowed into attribute bits on
+    ncurses builds with an 8-bit pair field (such as macOS's).
+  * Backgrounds are now always black, not the terminal's default colour,
+    which showed through as grey stripes on non-black terminal themes.
+  * Fix crash when pressing - or = in Matrix Rain.
   * Correct the record for 2.0.0, whose entry listed only 9 scenes. That
     release also shipped:
     - Slideshow scene (photos as Braille block art, six colour modes).
