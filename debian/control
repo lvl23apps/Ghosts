@@ -9,7 +9,7 @@ Rules-Requires-Root: no
 
 Package: ghosts
 Architecture: all
-Depends: ${misc:Depends}, python3 (>= 3.9), python3-curses
+Depends: ${misc:Depends}, python3 (>= 3.9)
 Recommends: tmux, python3-pil
 Description: Terminal scene viewer with animated effects
  Ghosts renders 10 animated scenes in 24-bit colour mapped to xterm-256,
