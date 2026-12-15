@@ -160,6 +160,19 @@ scenes/
   slideshow.py   — Braille block-art photo slideshow
 ```
 
+## Building the .deb
+
+Requires Docker and git (works from macOS):
+
+```bash
+scripts/build-deb.sh            # build + install/run test on Ubuntu 24.04 and Debian 12
+scripts/build-deb.sh --no-test  # build only
+```
+
+It builds the committed tree (`HEAD`) in a `debian:bookworm` container and writes `dist/ghosts.deb`. The test installs the package on a clean system and runs every scene. The script stops if the versions in `pyproject.toml` and `debian/changelog` differ.
+
+To release: bump both versions, commit and push, run the script, then use the `gh release create` command it prints.
+
 ## Troubleshooting
 
 ### Slideshow scene shows no images
