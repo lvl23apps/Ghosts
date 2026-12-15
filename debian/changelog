@@ -1,3 +1,16 @@
+ghosts (2.0.1-1) UNRELEASED; urgency=low
+
+  * Add scripts/build-deb.sh: builds the .deb in a Debian container and
+    tests it on clean Ubuntu 24.04 and Debian 12.
+  * Correct the record for 2.0.0, whose entry listed only 9 scenes. That
+    release also shipped:
+    - Slideshow scene (photos as Braille block art, six colour modes).
+    - Rendering speedups across all scenes.
+    - Packaging fixes: working pip install, /usr/bin/ghosts symlink
+      resolution, and dropped the nonexistent python3-curses dependency.
+
+ -- lvl23apps <lvl23apps@users.noreply.github.com>  Tue, 15 Dec 2026 02:24:00 +0000
+
 ghosts (2.0.0-1) unstable; urgency=low
 
   * Initial release of ghosts v2.
