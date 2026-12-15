@@ -1,6 +1,6 @@
 # Ghosts
 
-Terminal scene viewer — 9 animated scenes rendered in 24-bit colour via xterm-256 mapping.
+Terminal scene viewer — 10 animated scenes rendered in 24-bit colour via xterm-256 mapping.
 
 Built on a notcurses-inspired rendering model: z-ordered planes, per-cell 24-bit RGB, bilinear gradient fills, and step-based fade support.
 
@@ -157,6 +157,7 @@ scenes/
   bioscan.py     — bio scan
   computersim.py — classic computer sim
   switchboard.py — telephone switchboard
+  slideshow.py   — Braille block-art photo slideshow
 ```
 
 ## Troubleshooting
