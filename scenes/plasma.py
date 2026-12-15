@@ -74,7 +74,7 @@ _SPEED_MAX  = 4.0
 # ── Plasma field ──────────────────────────────────────────────────────────────
 
 def _plasma_value(col: int, row: int, t: float, cx: float, cy: float,
-                  complexity: int) -> float:
+                  complexity: int, wave_x: float, wave_y: float) -> float:
     """Return plasma field intensity in [0, 1] at character cell (col, row).
 
     col is halved to correct for the ~2:1 terminal cell aspect ratio so that
@@ -85,9 +85,11 @@ def _plasma_value(col: int, row: int, t: float, cx: float, cy: float,
     v       = 0.0
     max_amp = 0.0
 
-    # Level 1 — two orthogonal waves (always active)
-    v       += math.sin(x * 0.30 + t)
-    v       += math.sin(y * 0.45 + t * 0.75)
+    # Level 1 — two orthogonal waves (always active).  They depend only on
+    # col / row, so the caller precomputes them once per column / row:
+    #   wave_x = sin(col * 0.5 * 0.30 + t),  wave_y = sin(row * 0.45 + t * 0.75)
+    v       += wave_x
+    v       += wave_y
     max_amp += 2.0
 
     if complexity >= 2:          # diagonal ripple
@@ -278,9 +280,14 @@ class Plasma(Scene):
 
         self._plasma_plane.clear()
 
+        t          = self._t
+        complexity = self._complexity
+        waves_x    = [math.sin(col * 0.5 * 0.30 + t) for col in range(w)]
         for row in range(h - 1):           # leave last row for status bar
+            wave_y = math.sin(float(row) * 0.45 + t * 0.75)
             for col in range(w):
-                pv = _plasma_value(col, row, self._t, cx, cy, self._complexity)
+                pv = _plasma_value(col, row, t, cx, cy, complexity,
+                                   waves_x[col], wave_y)
 
                 # Character selection with lazy per-cell mutation
                 key = (row, col)

@@ -238,36 +238,47 @@ _CONTOUR_WIDTH  = 0.14   # fraction of each band that draws as a contour line
 
 # ── Field helpers ─────────────────────────────────────────────────────────────
 
-def _elevation(wx: float, wy: float, preset: dict) -> float:
-    """Terrain elevation at world (wx, wy) → [0, 1].
+def _elevation_fn(preset: dict):
+    """Build a terrain elevation function for one preset: (wx, wy) → [0, 1].
 
     Directional plane waves + domain warp + optional tanh sharpening +
     contrast compression.  Each preset produces a radically different
     elevation distribution.
+
+    The per-wave cos/sin(angle) and preset lookups are hoisted out of the
+    per-cell call — this runs once per terminal cell per frame.
     """
-    # Domain warp — compute displacements from ORIGINAL coordinates
     warp_amp, warp_freq = preset.get("warp", (0.0, 0.0))
-    if warp_amp:
-        dx = warp_amp * math.sin(wy * warp_freq + 1.3)
-        dy = warp_amp * math.cos(wx * warp_freq + 0.7)   # original wx
-        wx += dx
-        wy += dy
-
-    v = total_amp = 0.0
-    for angle, freq, phase, amp in preset["waves"]:
-        proj   = wx * math.cos(angle) + wy * math.sin(angle)
-        v         += amp * math.sin(proj * freq + phase)
+    waves = [(math.cos(angle), math.sin(angle), freq, phase, amp)
+             for angle, freq, phase, amp in preset["waves"]]
+    total_amp = 0.0
+    for *_, amp in waves:
         total_amp += amp
-
-    # Tanh sharpening: exaggerates peaks/troughs → cliff-like transitions
     steepness = preset.get("sharpen", 1.0)
-    if steepness != 1.0:
-        v = math.tanh((v / total_amp) * steepness) * total_amp
+    contrast  = preset.get("contrast", 1.0)
+    bias      = preset.get("bias", 0.0)
+    sin, cos, tanh = math.sin, math.cos, math.tanh
 
-    # Contrast compression then bias shift
-    contrast = preset.get("contrast", 1.0)
-    bias     = preset.get("bias", 0.0)
-    return max(0.0, min(1.0, (v / (2.0 * total_amp)) * contrast + 0.5 + bias))
+    def elevation(wx: float, wy: float) -> float:
+        # Domain warp — compute displacements from ORIGINAL coordinates
+        if warp_amp:
+            dx = warp_amp * sin(wy * warp_freq + 1.3)
+            dy = warp_amp * cos(wx * warp_freq + 0.7)   # original wx
+            wx += dx
+            wy += dy
+
+        v = 0.0
+        for ca, sa, freq, phase, amp in waves:
+            v += amp * sin((wx * ca + wy * sa) * freq + phase)
+
+        # Tanh sharpening: exaggerates peaks/troughs → cliff-like transitions
+        if steepness != 1.0:
+            v = tanh((v / total_amp) * steepness) * total_amp
+
+        # Contrast compression then bias shift
+        return max(0.0, min(1.0, (v / (2.0 * total_amp)) * contrast + 0.5 + bias))
+
+    return elevation
 
 
 def _lerp_color(c0: Color, c1: Color, t: float) -> Color:
@@ -426,7 +437,7 @@ class TopoFlyover(Scene):
         self._frame  += 1
         self._scroll += self._speed
 
-        preset  = _PRESETS[self._preset_key]
+        elevation = _elevation_fn(_PRESETS[self._preset_key])
         alt     = self._altitude
         cx      = w * 0.5
         frame   = self._frame
@@ -442,7 +453,7 @@ class TopoFlyover(Scene):
                 wx   = (col - cx) * alt * 0.5
                 wy   = self._scroll - row * alt
 
-                elev  = _elevation(wx, wy, preset)
+                elev  = elevation(wx, wy)
                 color = _terrain_color(elev, pal)
 
                 if self._contour:

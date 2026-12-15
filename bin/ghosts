@@ -3,8 +3,9 @@
 import sys
 import os
 
-# Support running from repo root or installed path
-_here = os.path.dirname(os.path.abspath(__file__))
+# Support running from repo root or installed path.  realpath (not abspath)
+# so the /usr/bin/ghosts → /usr/lib/ghosts/bin/ghosts symlink is followed.
+_here = os.path.dirname(os.path.realpath(__file__))
 _lib  = os.path.join(_here, "..", "usr", "lib", "ghosts")
 _repo = os.path.join(_here, "..")
 

@@ -1,6 +1,6 @@
 [build-system]
 requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.backends.legacy:build"
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "ghosts"
@@ -19,9 +19,11 @@ slideshow = ["Pillow>=9.0"]
 [project.scripts]
 ghosts = "ghosts2.main:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["ghosts2*"]
+# The repo root is flat (main.py, renderer.py, scenes/ …); install it as the
+# "ghosts2" package.  main.py puts its own directory on sys.path, so the
+# existing absolute imports (from renderer import …) keep working.
+[tool.setuptools]
+packages = ["ghosts2", "ghosts2.scenes"]
 
-[tool.setuptools.package-data]
-"*" = ["*.md"]
+[tool.setuptools.package-dir]
+ghosts2 = "."
