@@ -20,13 +20,19 @@ from __future__ import annotations
 import curses
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, Optional, Tuple
+from functools import lru_cache
+from typing import Dict, NamedTuple, Optional, Tuple
 
 
 # ── Color ────────────────────────────────────────────────────────────────────
 
-@dataclass(frozen=True)
-class Color:
+class Color(NamedTuple):
+    """Immutable 24-bit RGB colour.
+
+    A NamedTuple rather than a frozen dataclass: construction, hashing and
+    equality run in C, which matters because the compositor looks up every
+    cell's colour every frame and scenes create millions of Colors via lerp().
+    """
     r: int
     g: int
     b: int
@@ -40,27 +46,32 @@ class Color:
         )
 
     def to_256(self) -> int:
-        """Map to nearest xterm-256 colour index.
-
-        Uses the 6×6×6 colour cube (indices 16-231).
-        For near-grey colours the 24-step greyscale ramp (232-255) is used
-        when it produces a closer match.
-        """
-        r6 = round(self.r / 255 * 5)
-        g6 = round(self.g / 255 * 5)
-        b6 = round(self.b / 255 * 5)
-        cube = 16 + 36 * r6 + 6 * g6 + b6
-
-        # Greyscale ramp check: use it when r≈g≈b and not at pure extremes
-        rng = max(self.r, self.g, self.b) - min(self.r, self.g, self.b)
-        if rng < 20 and 0 < r6 < 5:
-            gray_idx = round(self.r / 255 * 23)
-            return 232 + gray_idx
-
-        return cube
+        return _to_256(self.r, self.g, self.b)
 
     def __repr__(self) -> str:
         return f"Color(#{self.r:02x}{self.g:02x}{self.b:02x})"
+
+
+@lru_cache(maxsize=65536)
+def _to_256(r: int, g: int, b: int) -> int:
+    """Map to nearest xterm-256 colour index.
+
+    Uses the 6×6×6 colour cube (indices 16-231).
+    For near-grey colours the 24-step greyscale ramp (232-255) is used
+    when it produces a closer match.
+    """
+    r6 = round(r / 255 * 5)
+    g6 = round(g / 255 * 5)
+    b6 = round(b / 255 * 5)
+    cube = 16 + 36 * r6 + 6 * g6 + b6
+
+    # Greyscale ramp check: use it when r≈g≈b and not at pure extremes
+    rng = max(r, g, b) - min(r, g, b)
+    if rng < 20 and 0 < r6 < 5:
+        gray_idx = round(r / 255 * 23)
+        return 232 + gray_idx
+
+    return cube
 
 
 # Sentinel colours ─────────────────────────────────────────────────────────
@@ -139,8 +150,10 @@ class Plane:
                  fg: Color = WHITE, bg: Color = BLACK,
                  bold: bool = False, dim: bool = False,
                  alpha: int = ALPHA_OPAQUE) -> None:
-        self.put(row, col, Cell(char=char, fg=fg, bg=bg,
-                                bold=bold, dim=dim, alpha=alpha))
+        # Bounds check inlined (rather than calling put()): this is the
+        # hottest call in most scenes — once per drawn cell per frame.
+        if 0 <= row < self.h and 0 <= col < self.w:
+            self._cells[(row, col)] = Cell(char, fg, bg, bold, dim, False, alpha)
 
     def get(self, row: int, col: int) -> Optional[Cell]:
         return self._cells.get((row, col))
@@ -220,6 +233,10 @@ class CursesRenderer:
 
     def __init__(self):
         self._pair_cache: Dict[Tuple[int, int], int] = {}
+        # (fg, bg, bold, dim, blink) → full curses attr.  Skips the RGB→256
+        # quantisation and pair lookup for colours already seen; cleared
+        # together with _pair_cache on eviction.
+        self._attr_cache: Dict[tuple, int] = {}
         self._next_pair  = self._PAIR_BASE
         self._can_256    = False
         self._stdscr     = None
@@ -258,6 +275,7 @@ class CursesRenderer:
         # Evict if full
         if self._next_pair >= min(self._PAIR_MAX, curses.COLOR_PAIRS - 1):
             self._pair_cache.clear()
+            self._attr_cache.clear()
             self._next_pair = self._PAIR_BASE + 8  # keep the eager greens
         pair = self._next_pair
         self._next_pair += 1
@@ -265,29 +283,42 @@ class CursesRenderer:
         self._pair_cache[key] = pair
         return pair
 
+    def _attr_for(self, cell: Cell) -> int:
+        """Compute (and cache) the curses attribute for a cell's colours/style."""
+        attr = curses.color_pair(self._get_pair(cell.fg, cell.bg))
+        if cell.bold:
+            attr |= curses.A_BOLD
+        if cell.dim:
+            attr |= curses.A_DIM
+        if cell.blink:
+            attr |= curses.A_BLINK
+        self._attr_cache[(cell.fg, cell.bg, cell.bold, cell.dim, cell.blink)] = attr
+        return attr
+
     def composite(self, planes: list[Plane], h: int, w: int) -> None:
         """Composite all planes z-back-to-front onto the curses screen."""
-        stdscr = self._stdscr
+        addstr     = self._stdscr.addstr
+        attr_cache = self._attr_cache
+        attr_for   = self._attr_for
+        transparent = ALPHA_TRANSPARENT
+        error      = curses.error
+        max_y      = h - 1
         for plane in sorted(planes, key=lambda p: p.z):
             py, px = plane.y, plane.x
             for (row, col), cell in plane._cells.items():
                 sy = py + row
                 sx = px + col
-                if sy < 0 or sy >= h - 1 or sx < 0 or sx >= w:
+                if sy < 0 or sy >= max_y or sx < 0 or sx >= w:
                     continue
-                if cell.alpha == ALPHA_TRANSPARENT:
+                if cell.alpha == transparent:
                     continue
-                pair = self._get_pair(cell.fg, cell.bg)
-                attr = curses.color_pair(pair)
-                if cell.bold:
-                    attr |= curses.A_BOLD
-                if cell.dim:
-                    attr |= curses.A_DIM
-                if cell.blink:
-                    attr |= curses.A_BLINK
+                attr = attr_cache.get(
+                    (cell.fg, cell.bg, cell.bold, cell.dim, cell.blink))
+                if attr is None:
+                    attr = attr_for(cell)
                 try:
-                    stdscr.addstr(sy, sx, cell.char, attr)
-                except curses.error:
+                    addstr(sy, sx, cell.char, attr)
+                except error:
                     pass
 
     def status(self, stdscr, h: int, w: int, text: str,

@@ -10,7 +10,7 @@ Built on a notcurses-inspired rendering model:
 
 Controls:
   ↑ / ↓        intensity 1–10
-  ← / → Space  prev / next scene
+  ← / → Tab    prev / next scene
   q / Esc      quit
 
 Scene-specific controls are shown in the status bar.
@@ -55,6 +55,7 @@ def _run(stdscr) -> None:
     scenes[idx].init(renderer, h, w)
 
     while True:
+        t0  = time.monotonic()
         key = stdscr.getch()
 
         if key in (ord("q"), 27):
@@ -87,8 +88,6 @@ def _run(stdscr) -> None:
 
         elif key != -1:
             scenes[idx].on_key(key)
-
-        t0 = time.monotonic()
 
         sc  = scenes[idx]
         sc.update(h, w)
