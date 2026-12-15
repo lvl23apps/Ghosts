@@ -20,7 +20,7 @@ import math
 import random
 from typing import Optional
 
-from renderer import Plane, Color, BLACK
+from renderer import Plane, Cell, Color, BLACK
 from scene_base import Scene
 from effects import _BURST_SIZES, _Burst
 
@@ -238,47 +238,62 @@ _CONTOUR_WIDTH  = 0.14   # fraction of each band that draws as a contour line
 
 # ── Field helpers ─────────────────────────────────────────────────────────────
 
-def _elevation_fn(preset: dict):
-    """Build a terrain elevation function for one preset: (wx, wy) → [0, 1].
+def _elevation_field(preset: dict, h: int, w: int,
+                     cx: float, alt: float, scroll: float) -> list[list[float]]:
+    """Terrain elevation in [0, 1] for every screen cell: field[row][col].
 
     Directional plane waves + domain warp + optional tanh sharpening +
     contrast compression.  Each preset produces a radically different
     elevation distribution.
 
-    The per-wave cos/sin(angle) and preset lookups are hoisted out of the
-    per-cell call — this runs once per terminal cell per frame.
+    World coordinates: wx = (col - cx) * alt * 0.5  (x aspect-corrected so
+    radial features look circular), wy = scroll - row * alt.
+
+    Evaluated separably rather than per cell.  The domain warp displaces x by
+    a function of wy (row only) and y by a function of wx (column only), so
+    each wave's phase splits into a column term A plus a row term B, and
+    amp·sin(A + B) = (amp·sin A)·cos B + (amp·cos A)·sin B.  All sin/cos are
+    then per-row or per-column; per cell each wave costs two multiplies.
     """
-    warp_amp, warp_freq = preset.get("warp", (0.0, 0.0))
-    waves = [(math.cos(angle), math.sin(angle), freq, phase, amp)
-             for angle, freq, phase, amp in preset["waves"]]
-    total_amp = 0.0
-    for *_, amp in waves:
-        total_amp += amp
-    steepness = preset.get("sharpen", 1.0)
-    contrast  = preset.get("contrast", 1.0)
-    bias      = preset.get("bias", 0.0)
     sin, cos, tanh = math.sin, math.cos, math.tanh
+    warp_amp, warp_freq = preset.get("warp", (0.0, 0.0))
+    waves     = preset["waves"]
+    total_amp = sum(wave[3] for wave in waves)
+    steepness = preset.get("sharpen", 1.0)
+    scale     = preset.get("contrast", 1.0) / (2.0 * total_amp)
+    offset    = 0.5 + preset.get("bias", 0.0)
 
-    def elevation(wx: float, wy: float) -> float:
-        # Domain warp — compute displacements from ORIGINAL coordinates
-        if warp_amp:
-            dx = warp_amp * sin(wy * warp_freq + 1.3)
-            dy = warp_amp * cos(wx * warp_freq + 0.7)   # original wx
-            wx += dx
-            wy += dy
+    wxs = [(col - cx) * alt * 0.5 for col in range(w)]
+    wys = [scroll - row * alt for row in range(h)]
+    # Warp: x shifts by a function of wy (per row), y by a function of wx (per col)
+    dxs = [warp_amp * sin(wy * warp_freq + 1.3) for wy in wys] if warp_amp else [0.0] * h
+    dys = [warp_amp * cos(wx * warp_freq + 0.7) for wx in wxs] if warp_amp else [0.0] * w
 
-        v = 0.0
-        for ca, sa, freq, phase, amp in waves:
-            v += amp * sin((wx * ca + wy * sa) * freq + phase)
+    # Per wave: column tables (amp·sin A, amp·cos A), row tables (cos B, sin B)
+    col_tabs, row_tabs = [], []
+    for angle, freq, phase, amp in waves:
+        ca, sa = cos(angle), sin(angle)
+        col_a = [(wx * ca + dy * sa) * freq + phase for wx, dy in zip(wxs, dys)]
+        row_b = [(dx * ca + wy * sa) * freq for wy, dx in zip(wys, dxs)]
+        col_tabs.append(([amp * sin(x) for x in col_a], [amp * cos(x) for x in col_a]))
+        row_tabs.append(([cos(x) for x in row_b], [sin(x) for x in row_b]))
+
+    field = []
+    for row in range(h):
+        (sa0, ca0), (cb0, sb0) = col_tabs[0], (row_tabs[0][0][row], row_tabs[0][1][row])
+        v = [s * cb0 + c * sb0 for s, c in zip(sa0, ca0)]
+        for (sak, cak), (cbs, sbs) in zip(col_tabs[1:], row_tabs[1:]):
+            cb, sb = cbs[row], sbs[row]
+            v = [acc + s * cb + c * sb for acc, s, c in zip(v, sak, cak)]
 
         # Tanh sharpening: exaggerates peaks/troughs → cliff-like transitions
         if steepness != 1.0:
-            v = tanh((v / total_amp) * steepness) * total_amp
+            k = steepness / total_amp
+            v = [tanh(x * k) * total_amp for x in v]
 
-        # Contrast compression then bias shift
-        return max(0.0, min(1.0, (v / (2.0 * total_amp)) * contrast + 0.5 + bias))
-
-    return elevation
+        # Contrast compression then bias shift, clamped to [0, 1]
+        field.append([min(1.0, max(0.0, x * scale + offset)) for x in v])
+    return field
 
 
 def _lerp_color(c0: Color, c1: Color, t: float) -> Color:
@@ -302,28 +317,37 @@ def _terrain_color(elev: float, palette_idx: int) -> Color:
     return stops[-1][1]
 
 
-def _terrain_char(elev: float, wx_i: int, wy_i: int,
-                  frame: int) -> tuple[str, bool, bool]:
-    """Return (char, bold, dim) for a terrain cell.
-
-    Water bands animate using frame + position; land bands are stable via hash.
-    """
-    for upper, chars, animates in _CHAR_BANDS:
-        if elev <= upper:
-            if animates:
-                idx  = (wx_i * 3 + wy_i * 5 + frame // 4) % len(chars)
-                return chars[idx], False, elev < 0.12
-            else:
-                h    = ((wx_i * 2654435761) ^ (wy_i * 2246822519)) & 0x7FFFFFFF
-                bold = elev > 0.82
-                dim  = elev < 0.42
-                return chars[h % len(chars)], bold, dim
-    return "·", False, False
-
-
 def _on_contour(elev: float) -> bool:
     frac = (elev * _CONTOUR_LEVELS) % 1.0
     return frac < _CONTOUR_WIDTH or frac > (1.0 - _CONTOUR_WIDTH)
+
+
+# Elevation is quantised to 1/_LUT_STEPS for the per-cell lookups below: well
+# under one RGB unit of colour error, far finer than the xterm-256 palette.
+_LUT_STEPS = 8192
+_lut_cache: dict[int, list] = {}
+
+
+def _terrain_lut(palette_idx: int) -> list[tuple]:
+    """Per palette: elevation step → (color, chars, animates, bold, dim,
+    on_contour, contour_dim_color).  Built once per palette, then cached."""
+    lut = _lut_cache.get(palette_idx)
+    if lut is None:
+        lut = []
+        for i in range(_LUT_STEPS + 1):
+            elev  = i / _LUT_STEPS
+            color = _terrain_color(elev, palette_idx)
+            for upper, chars, animates in _CHAR_BANDS:
+                if elev <= upper:
+                    break
+            if animates:
+                bold, dim = False, elev < 0.12
+            else:
+                bold, dim = elev > 0.82, elev < 0.42
+            lut.append((color, chars, animates, bold, dim, _on_contour(elev),
+                        _lerp_color(color, BLACK, 0.72)))
+        _lut_cache[palette_idx] = lut
+    return lut
 
 
 # ── Scene ─────────────────────────────────────────────────────────────────────
@@ -437,44 +461,57 @@ class TopoFlyover(Scene):
         self._frame  += 1
         self._scroll += self._speed
 
-        elevation = _elevation_fn(_PRESETS[self._preset_key])
         alt     = self._altitude
         cx      = w * 0.5
         frame   = self._frame
         pal     = self._palette_idx
+        rows    = h - 1                    # last row is the status bar
 
-        self._topo_plane.clear()
+        field = _elevation_field(_PRESETS[self._preset_key], rows, w,
+                                 cx, alt, self._scroll)
+        lut   = _terrain_lut(pal)
+        steps = _LUT_STEPS
 
-        for row in range(h - 1):
-            for col in range(w):
-                # World coordinates.
-                # x is aspect-corrected (×0.5) so radial features look circular.
-                # y counts forward from the top; scroll advances the entire field.
-                wx   = (col - cx) * alt * 0.5
-                wy   = self._scroll - row * alt
+        # The plane is fully rewritten every frame and every cell is in
+        # bounds, so build its dict directly instead of put_char per cell.
+        cells = self._topo_plane._cells
+        cells.clear()
+        wxs = [(col - cx) * alt * 0.5 for col in range(w)]
 
-                elev  = elevation(wx, wy)
-                color = _terrain_color(elev, pal)
-
-                if self._contour:
-                    if _on_contour(elev):
-                        wx_i = int(wx * 10) & 0xFF
-                        wy_i = int(wy * 10) & 0xFF
-                        ci   = ((wx_i * 17 + wy_i * 31) ^ frame) % len(_CONTOUR_CHARS)
-                        self._topo_plane.put_char(
-                            row, col, _CONTOUR_CHARS[ci],
-                            fg=color, bg=BLACK, bold=True)
+        if self._contour:
+            # Per-column / per-row parts of the contour glyph hash
+            hx  = [(int(wx * 10) & 0xFF) * 17 for wx in wxs]
+            nch = len(_CONTOUR_CHARS)
+            for row, elevs in enumerate(field):
+                hy = (int((self._scroll - row * alt) * 10) & 0xFF) * 31
+                for col, elev in enumerate(elevs):
+                    color, _, _, _, _, contour, dim_col = lut[int(elev * steps + 0.5)]
+                    if contour:
+                        cells[(row, col)] = Cell(
+                            _CONTOUR_CHARS[((hx[col] + hy) ^ frame) % nch],
+                            color, BLACK, True)
                     else:
                         # Dim terrain char between contour lines
-                        dim_col = _lerp_color(color, Color(0, 0, 0), 0.72)
-                        self._topo_plane.put_char(
-                            row, col, "·", fg=dim_col, bg=BLACK, dim=True)
-                else:
-                    wx_i = int(wx * 10) & 0xFFFF
-                    wy_i = int(wy * 10) & 0xFFFF
-                    char, bold, dim = _terrain_char(elev, wx_i, wy_i, frame)
-                    self._topo_plane.put_char(
-                        row, col, char, fg=color, bg=BLACK, bold=bold, dim=dim)
+                        cells[(row, col)] = Cell("·", dim_col, BLACK, False, True)
+        else:
+            # Per-column / per-row parts of the glyph hashes:
+            #   water: (wx_i*3 + wy_i*5 + frame//4) % n   (animated)
+            #   land:  ((wx_i*2654435761) ^ (wy_i*2246822519)) & 0x7FFFFFFF % n
+            wx_is  = [int(wx * 10) & 0xFFFF for wx in wxs]
+            water_x = [wx_i * 3 for wx_i in wx_is]
+            land_x  = [wx_i * 2654435761 for wx_i in wx_is]
+            tick    = frame // 4
+            for row, elevs in enumerate(field):
+                wy_i    = int((self._scroll - row * alt) * 10) & 0xFFFF
+                water_y = wy_i * 5 + tick
+                land_y  = wy_i * 2246822519
+                for col, elev in enumerate(elevs):
+                    color, chars, animates, bold, dim, _, _ = lut[int(elev * steps + 0.5)]
+                    if animates:
+                        char = chars[(water_x[col] + water_y) % len(chars)]
+                    else:
+                        char = chars[((land_x[col] ^ land_y) & 0x7FFFFFFF) % len(chars)]
+                    cells[(row, col)] = Cell(char, color, BLACK, bold, dim)
 
         # Burst mode
         if self._burst_mode:
