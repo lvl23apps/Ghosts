@@ -61,6 +61,11 @@ _SHEAR_MIN  = -1.5
 _SHEAR_MAX  =  1.5
 _SHEAR_STEP =  0.25
 
+# Character density (column count multiplier), adjusted with - / =
+_CHAR_SCALE_STEP = 0.25
+_CHAR_SCALE_MIN  = 0.25
+_CHAR_SCALE_MAX  = 4.0
+
 _POOL_LABELS = {
     None:       "RANDOM",
     "katakana": "KATAKANA",
