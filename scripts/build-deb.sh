@@ -30,6 +30,7 @@ docker info >/dev/null 2>&1 || { echo "error: docker daemon not running" >&2; ex
 py_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 deb_full=$(head -1 debian/changelog | sed -n 's/^ghosts (\(.*\)).*/\1/p')
 deb_ver=${deb_full%-*}
+deb_dist=$(head -1 debian/changelog | sed -n 's/^ghosts ([^)]*) \([^;]*\);.*/\1/p')
 if [[ "$py_ver" != "$deb_ver" ]]; then
     echo "error: version mismatch: pyproject.toml=$py_ver debian/changelog=$deb_full" >&2
     echo "       bump both (dch -v $py_ver-1 \"...\" or edit debian/changelog)" >&2
@@ -107,5 +108,11 @@ echo
 echo "==> dist/ghosts.deb  ghosts $deb_full"
 echo "    sha256 $(shasum -a 256 dist/ghosts.deb | cut -d" " -f1)"
 echo
-echo "To publish (after committing and pushing the version bump):"
+if [[ "$deb_dist" == "UNRELEASED" ]]; then
+    echo "NOTE: debian/changelog is still UNRELEASED: this is a draft build, not for publishing."
+    echo "To release: change UNRELEASED to unstable, set the entry's date to now"
+    echo "(date -R), commit and push, re-run this script, then:"
+else
+    echo "To publish (after committing and pushing the version bump):"
+fi
 echo "    gh release create v$py_ver dist/ghosts.deb --target \$(git rev-parse HEAD) --title \"Ghosts v$py_ver\" --generate-notes"

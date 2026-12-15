@@ -171,7 +171,11 @@ scripts/build-deb.sh --no-test  # build only
 
 It builds the committed tree (`HEAD`) in a `debian:bookworm` container and writes `dist/ghosts.deb`. The test installs the package on a clean system and runs every scene. The script stops if the versions in `pyproject.toml` and `debian/changelog` differ.
 
-To release: bump both versions, commit and push, run the script, then use the `gh release create` command it prints.
+To release:
+
+1. Bump the version in `pyproject.toml` and add a `debian/changelog` entry. While you're still working on the release, mark the entry `UNRELEASED`.
+2. When ready, change `UNRELEASED` to `unstable` and set the entry's date to now (`date -R`).
+3. Commit and push, run the script, then use the `gh release create` command it prints.
 
 ## Troubleshooting
 
